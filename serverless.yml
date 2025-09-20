@@ -1,0 +1,236 @@
+service: kit-attendance-system
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  stage: ${opt:stage, 'dev'}
+  versionFunctions: false
+  region: ${env:AWS_REGION, 'ap-northeast-1'}
+  timeout: 29
+  memorySize: 256
+  vpc:
+    securityGroupIds:
+      - !Ref LambdaSecurityGroup
+    subnetIds:
+      - !Ref PrivateSubnet1
+  environment:
+
+custom:
+  dotenv:
+    exclude:
+      - AWS_REGION
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+  includeDependencies:
+    enableCaching: true
+  serverless-offline:
+    httpPort: 3001
+    lambdaPort: 3002
+
+functions:
+  app:
+    handler: dist/lambda.handler
+    events:
+      - http:
+          method: any
+          path: /{proxy+}
+          cors: true
+
+package:
+  excludeDevDependencies: true
+  patterns:
+    - '!node_modules/.cache/**'
+    - '!node_modules/typescript/**'
+    - '!node_modules/@types/**'
+    - '!test/**'
+    - '!.git/**'
+    - '!.github/**'
+    - '!.vscode/**'
+    - '!.env*'
+    - '!README.md'
+    - '!tsconfig.json'
+    - '!jest.config.js'
+    - '!.prettierrc'
+    - '!.eslintrc.js'
+
+plugins:
+  - serverless-offline
+  - serverless-dotenv-plugin
+  - serverless-plugin-common-excludes
+  - serverless-plugin-include-dependencies
+
+# CloudFormation resources to create VPC infrastructure
+resources:
+  Resources:
+    # VPC
+    AttendanceSystemVPC:
+      Type: AWS::EC2::VPC
+      Properties:
+        CidrBlock: 10.0.0.0/16
+        EnableDnsHostnames: true
+        EnableDnsSupport: true
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-vpc
+
+    # Internet Gateway
+    AttendanceSystemIGW:
+      Type: AWS::EC2::InternetGateway
+      Properties:
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-igw
+
+    AttendanceSystemIGWAttachment:
+      Type: AWS::EC2::VPCGatewayAttachment
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        InternetGatewayId: !Ref AttendanceSystemIGW
+
+    # Public Subnet (for NAT Gateway)
+    PublicSubnet1:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        CidrBlock: 10.0.1.0/24
+        AvailabilityZone: ${self:provider.region}a
+        MapPublicIpOnLaunch: true
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-public-subnet-1
+
+    # NAT Gateway
+    NATGateway1EIP:
+      Type: AWS::EC2::EIP
+      DependsOn: AttendanceSystemIGWAttachment
+      Properties:
+        Domain: vpc
+
+    NATGateway1:
+      Type: AWS::EC2::NatGateway
+      Properties:
+        AllocationId: !GetAtt NATGateway1EIP.AllocationId
+        SubnetId: !Ref PublicSubnet1
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-nat-gateway-1
+
+    # Private Subnet (for Lambda)
+    PrivateSubnet1:
+      Type: AWS::EC2::Subnet
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        CidrBlock: 10.0.10.0/24
+        AvailabilityZone: ${self:provider.region}a
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-private-subnet-1
+
+    # Route Tables
+    PublicRouteTable:
+      Type: AWS::EC2::RouteTable
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-public-rt
+
+    DefaultPublicRoute:
+      Type: AWS::EC2::Route
+      DependsOn: AttendanceSystemIGWAttachment
+      Properties:
+        RouteTableId: !Ref PublicRouteTable
+        DestinationCidrBlock: 0.0.0.0/0
+        GatewayId: !Ref AttendanceSystemIGW
+
+    PublicSubnet1RouteTableAssociation:
+      Type: AWS::EC2::SubnetRouteTableAssociation
+      Properties:
+        RouteTableId: !Ref PublicRouteTable
+        SubnetId: !Ref PublicSubnet1
+
+    PrivateRouteTable1:
+      Type: AWS::EC2::RouteTable
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-private-rt-1
+
+    DefaultPrivateRoute1:
+      Type: AWS::EC2::Route
+      Properties:
+        RouteTableId: !Ref PrivateRouteTable1
+        DestinationCidrBlock: 0.0.0.0/0
+        NatGatewayId: !Ref NATGateway1
+
+    PrivateSubnet1RouteTableAssociation:
+      Type: AWS::EC2::SubnetRouteTableAssociation
+      Properties:
+        RouteTableId: !Ref PrivateRouteTable1
+        SubnetId: !Ref PrivateSubnet1
+
+    # Security Group
+    LambdaSecurityGroup:
+      Type: AWS::EC2::SecurityGroup
+      Properties:
+        GroupDescription: Security group for Lambda functions
+        VpcId: !Ref AttendanceSystemVPC
+        SecurityGroupEgress:
+          - IpProtocol: -1
+            CidrIp: 0.0.0.0/0
+        Tags:
+          - Key: Name
+            Value: ${self:service}-${self:provider.stage}-lambda-sg
+
+    VPC Endpoint for S3
+    S3VPCEndpoint:
+      Type: AWS::EC2::VPCEndpoint
+      Properties:
+        VpcId: !Ref AttendanceSystemVPC
+        ServiceName: !Sub 'com.amazonaws.${self:provider.region}.s3'
+        VpcEndpointType: Gateway
+        RouteTableIds:
+          - !Ref PrivateRouteTable1
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal: '*'
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:DeleteObject
+                - s3:ListBucket
+                - s3:GetBucketLocation
+                - s3:ListBucketMultipartUploads
+                - s3:AbortMultipartUpload
+                - s3:ListMultipartUploadParts
+              Resource:
+                - 'arn:aws:s3:::*'
+                - 'arn:aws:s3:::*/*'
+
+  Outputs:
+    VPCId:
+      Description: VPC ID
+      Value: !Ref AttendanceSystemVPC
+      Export:
+        Name: ${self:service}-${self:provider.stage}-vpc-id
+
+    PrivateSubnet1Id:
+      Description: Private Subnet 1 ID
+      Value: !Ref PrivateSubnet1
+      Export:
+        Name: ${self:service}-${self:provider.stage}-private-subnet-1-id
+
+    SecurityGroupId:
+      Description: Lambda Security Group ID
+      Value: !Ref LambdaSecurityGroup
+      Export:
+        Name: ${self:service}-${self:provider.stage}-lambda-sg-id
+
+    S3VPCEndpointId:
+      Description: S3 VPC Endpoint ID
+      Value: !Ref S3VPCEndpoint
+      Export:
+        Name: ${self:service}-${self:provider.stage}-s3-vpc-endpoint-id
